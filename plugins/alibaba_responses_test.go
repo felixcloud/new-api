@@ -43,7 +43,7 @@ func TestAlibabaResponsesProtocol(t *testing.T) {
 	})
 
 	t.Run("selects image and video usage profiles for every declared model", func(t *testing.T) {
-		require.Len(t, plugin.Meta.UsageProfiles, 9)
+		require.Len(t, plugin.Meta.UsageProfiles, 11) // yunai fork: +2 HappyWan split-duration/dynamic-range profiles
 		covered := make(map[string]bool)
 		for _, profile := range plugin.Meta.UsageProfiles {
 			for _, name := range profile.Models {
@@ -71,6 +71,13 @@ func TestAlibabaResponsesProtocol(t *testing.T) {
 				assert.Equal(t, plugin.Meta.UsageSchema["seconds"], schema["seconds"], name)
 				assert.Equal(t, []string{"720P", "1080P"}, schema["resolution"].Enum, name)
 				assert.Equal(t, "boolean", schema["audio"].Type, name)
+			case name == "happywan-prime": // yunai fork
+				assert.ElementsMatch(t, []string{"seconds", "resolution", "input_video_seconds", "dynamic_range"}, keysOf(schema), name)
+				assert.Equal(t, []string{"480P", "720P", "1080P", "4K"}, schema["resolution"].Enum, name)
+				assert.Equal(t, []string{"sdr", "hdr"}, schema["dynamic_range"].Enum, name)
+			case name == "happywan" || name == "happywan-prime-us": // yunai fork
+				assert.ElementsMatch(t, []string{"seconds", "resolution", "input_video_seconds"}, keysOf(schema), name)
+				assert.Equal(t, []string{"480P", "720P", "1080P"}, schema["resolution"].Enum, name)
 			default:
 				assert.ElementsMatch(t, []string{"seconds", "resolution"}, keysOf(schema), name)
 				assert.Equal(t, plugin.Meta.UsageSchema["seconds"], schema["seconds"], name)
@@ -364,9 +371,12 @@ func TestAlibabaWanModelCapabilities(t *testing.T) {
 		service    string
 		seconds    float64
 	}{
+		{"happyhorse-1.0-t2v", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5}, // yunai fork
 		{"wan3.0-video", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
 		{"wan3.0-video-prime", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
 		{"happywan", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},
+		{"happywan-prime", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P", "4K"}, "", "adaptive", "video-generation", 5}, // yunai fork
+		{"happywan-prime-us", map[string]any{"prompt": "a cat"}, "1080P", []string{"480P", "720P", "1080P"}, "", "adaptive", "video-generation", 5},    // yunai fork
 		{"wan2.7-t2v", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
 		{"wan2.7-t2v-2026-04-25", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
 		{"wan2.7-t2v-2026-06-12", map[string]any{"prompt": "a cat"}, "1080P", []string{"720P", "1080P"}, "", "16:9", "video-generation", 5},
@@ -404,11 +414,17 @@ func TestAlibabaWanModelCapabilities(t *testing.T) {
 			if tc.model == "wan2.6-i2v-flash" {
 				wantFacts["audio"] = true // priced separately for silent output; defaults to audio
 			}
+			if strings.HasPrefix(tc.model, "happywan") { // yunai fork: split input/output duration facts
+				wantFacts["input_video_seconds"] = float64(0)
+			}
+			if tc.model == "happywan-prime" { // yunai fork: 4K SDR/HDR dynamic_range fact
+				wantFacts["dynamic_range"] = "sdr"
+			}
 			assert.Equal(t, wantFacts, facts)
 			assert.Equal(t, tc.input, body["input"])
 			parameters := body["parameters"].(map[string]any)
-			if tc.model == "happywan" {
-				assert.NotContains(t, parameters, "prompt_extend") // not a HappyWan parameter
+			if strings.HasPrefix(tc.model, "happywan") || tc.model == "happyhorse-1.0-t2v" { // yunai fork
+				assert.NotContains(t, parameters, "prompt_extend") // not a HappyWan / HappyHorse parameter
 			}
 			if tc.size != "" {
 				assert.Equal(t, tc.size, parameters["size"])
@@ -555,8 +571,11 @@ func TestAlibabaWanDurationValidation(t *testing.T) {
 		valid   []int
 		invalid []any
 	}{
+		{"happyhorse-1.0-t2v", []int{3, 5, 15}, []any{-1, 2, 16, 3.5}}, // yunai fork
 		{"wan3.0-video", []int{-1, 2, 30}, []any{0, 1, 31, 2.5}},
 		{"happywan", []int{-1, 2, 45}, []any{0, 1, 46, 2.5}},
+		{"happywan-prime", []int{-1, 2, 45}, []any{0, 1, 46, 2.5}},    // yunai fork
+		{"happywan-prime-us", []int{-1, 2, 45}, []any{0, 1, 46, 2.5}}, // yunai fork
 		{"wan2.7-t2v", []int{2, 15}, []any{-1, 0, 1, 16, 2.5}},
 		{"wan2.6-i2v", []int{2, 15}, []any{1, 16}},
 		{"wan2.6-t2v-us", []int{5, 10, 15}, []any{2, 6, 16}},
@@ -627,7 +646,7 @@ func TestAlibabaWanMediaInputs(t *testing.T) {
 		{"Wan3 reference video reserves input and output", "wan3.0-video", map[string]any{"duration": 5, "media": []any{map[string]any{"type": "reference_video", "url": clip}, map[string]any{"type": "reference_audio", "url": audio}}}, map[string]any{"media": []any{map[string]any{"type": "reference_video", "url": clip}, map[string]any{"type": "reference_audio", "url": audio}}}, 30},
 		{"Wan3 frame pair", "wan3.0-video-prime", map[string]any{"images": []string{first, last}, "audio": false}, map[string]any{"media": []any{map[string]any{"type": "first_frame", "url": first}, map[string]any{"type": "last_frame", "url": last}}}, 5},
 		{"HappyWan last frame alone", "happywan", map[string]any{"metadata": map[string]any{"input": map[string]any{"media": []any{map[string]any{"type": "last_frame", "url": last}}}}}, map[string]any{"media": []any{map[string]any{"type": "last_frame", "url": last}}}, 5},
-		{"HappyWan reference video reserves its longest output", "happywan", map[string]any{"duration": 5, "media": []any{map[string]any{"type": "reference_video", "url": clip}}}, map[string]any{"media": []any{map[string]any{"type": "reference_video", "url": clip}}}, 45},
+		{"HappyWan reference video reserves input separately", "happywan", map[string]any{"duration": 5, "media": []any{map[string]any{"type": "reference_video", "url": clip}}}, map[string]any{"media": []any{map[string]any{"type": "reference_video", "url": clip}}}, 5}, // yunai fork: output seconds=5, input_video_seconds=45
 		{"HappyWan takes fifty reference images", "happywan", map[string]any{"prompt": "a cat", "media": slices.Repeat([]any{map[string]any{"type": "reference_image", "url": first}}, 50)}, map[string]any{"prompt": "a cat", "media": slices.Repeat([]any{map[string]any{"type": "reference_image", "url": first}}, 50)}, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -636,6 +655,9 @@ func TestAlibabaWanMediaInputs(t *testing.T) {
 			body, facts, _ := submitAlibabaRequest(t, plugin, tc.model, request)
 			assert.Equal(t, tc.input, body["input"])
 			assert.Equal(t, tc.seconds, facts["seconds"])
+			if tc.name == "HappyWan reference video reserves input separately" { // yunai fork
+				assert.Equal(t, float64(45), facts["input_video_seconds"])
+			}
 			if request["audio"] == false {
 				assert.Equal(t, false, body["parameters"].(map[string]any)["audio"])
 			}
@@ -674,7 +696,11 @@ func TestAlibabaWanCompletionFactsAndArtifacts(t *testing.T) {
 		{"digital human fractional duration", "wan2.2-s2v", map[string]any{"duration": 18.13, "SR": 480}, map[string]any{"seconds": 18.13, "resolution": "480P"}},
 		{"Wan3 input plus output", "wan3.0-video", map[string]any{"input_video_duration": 4.25, "output_video_duration": 6.5, "duration": 6.5, "SR": 720}, map[string]any{"seconds": 10.75, "resolution": "720P"}},
 		{"Wan3 without reference video", "wan3.0-video-prime", map[string]any{"input_video_duration": 0, "output_video_duration": 8, "SR": 1080}, map[string]any{"seconds": float64(8), "resolution": "1080P"}},
-		{"HappyWan input plus output", "happywan", map[string]any{"input_video_duration": 4.0, "output_video_duration": 8.0, "duration": 12.0, "SR": 720}, map[string]any{"seconds": float64(12), "resolution": "720P"}},
+		{"HappyWan split input and output", "happywan", map[string]any{"input_video_duration": 4.0, "output_video_duration": 8.0, "duration": 12.0, "SR": 720}, map[string]any{"seconds": float64(8), "input_video_seconds": float64(4), "resolution": "720P"}},                                                      // yunai fork
+		{"HappyWan Prime 4K HDR split duration", "happywan-prime", map[string]any{"input_video_duration": 5.5, "output_video_duration": 10.0, "duration": 15.5, "SR": 2160, "dynamic_range": "hdr"}, map[string]any{"seconds": float64(10), "input_video_seconds": 5.5, "resolution": "4K", "dynamic_range": "hdr"}}, // yunai fork
+		{"HappyWan Prime 4K SDR no ref video", "happywan-prime", map[string]any{"input_video_duration": 0, "output_video_duration": 5, "SR": 2160, "dynamic_range": "sdr"}, map[string]any{"seconds": float64(5), "input_video_seconds": float64(0), "resolution": "4K", "dynamic_range": "sdr"}},                    // yunai fork
+		{"HappyWan Prime negative input rejected by host", "happywan-prime", map[string]any{"input_video_duration": -2, "output_video_duration": 5, "SR": 2160}, nil},                                                                                                                                                // yunai fork
+		{"HappyWan Prime unknown dynamic_range rejected by host", "happywan-prime", map[string]any{"input_video_duration": 0, "output_video_duration": 5, "SR": 2160, "dynamic_range": "dolby"}, nil},                                                                                                                // yunai fork
 		{"Wan3 missing input duration preserves reserved seconds", "wan3.0-video", map[string]any{"output_video_duration": 6, "SR": 720}, map[string]any{"resolution": "720P"}},
 		{"2.7 continuation uses total duration", "wan2.7-i2v", map[string]any{"duration": 15, "output_video_duration": 12, "SR": 1080}, map[string]any{"seconds": float64(15), "resolution": "1080P"}},
 		{"flash silent output settles as silent", "wan2.6-i2v-flash", map[string]any{"duration": 5, "SR": 720, "audio": false}, map[string]any{"seconds": float64(5), "resolution": "720P", "audio": false}},
@@ -1155,6 +1181,12 @@ func TestAlibabaNativeRequestsGoAsSent(t *testing.T) {
 			wantFacts: map[string]any{"seconds": float64(5), "resolution": "1080P"}, wantVideoBody: true,
 		},
 		{
+			name: "a mapped Qwen image ID keeps the native service", path: "/ali/api/v1/services/aigc/multimodal-generation/generation", decoder: "createImageTask",
+			body: map[string]any{"model": "qwen-image-3.0", "input": messages, "parameters": map[string]any{"n": 2, "size": "1024*1024"}}, upstream: "qwen/qwen-image-3.0",
+			wantURL: "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation", wantHeaders: map[string]any{}, wantType: "json",
+			wantFacts: map[string]any{"image_count": float64(2), "output_image_type": "qima_output_1k", "input_image_count": float64(0)},
+		},
+		{
 			name: "interleaved output without X-DashScope-Sse", path: "/api/v1/services/aigc/multimodal-generation/generation", decoder: "createImageTask",
 			body:    map[string]any{"model": "wan2.6-image", "input": messages, "parameters": map[string]any{"enable_interleave": true, "max_images": 3}},
 			wantURL: "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation", wantHeaders: map[string]any{},
@@ -1205,8 +1237,8 @@ func TestAlibabaNativeRequestsGoAsSent(t *testing.T) {
 			assert.Equal(t, tc.wantHeaders, sent)
 			assert.Equal(t, tc.wantType, descriptor["responseType"])
 			body := descriptor["body"].(map[string]any)
+			assert.Equal(t, upstream, body["model"])
 			if tc.wantVideoBody {
-				assert.Equal(t, upstream, body["model"])
 				assert.Equal(t, tc.body["input"], body["input"])
 			} else {
 				assert.Equal(t, tc.wantStream, body["parameters"].(map[string]any)["stream"])
@@ -1274,6 +1306,61 @@ func decodeAlibabaImage(t *testing.T, plugin *jsplugin.LoadedPlugin, operation s
 		return nil, err
 	}
 	return alibabaObject(t, value), nil
+}
+
+func TestAlibabaImageModelMapping(t *testing.T) {
+	plugin := newAlibabaPlugin(t)
+	const declared, upstream = "qwen-image-3.0", "qwen/qwen-image-3.0"
+	intent, err := decodeAlibabaImage(t, plugin, "generate", map[string]any{"model": declared, "prompt": "a cat", "n": 2, "size": "1024x1024"})
+	require.NoError(t, err)
+	request := intent["requestBody"].(map[string]any)
+	body, facts, url := submitAlibabaRequest(t, plugin, upstream, request)
+	assert.Equal(t, "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation", url)
+	assert.Equal(t, upstream, body["model"])
+	assert.Equal(t, map[string]any{"image_count": float64(2), "output_image_type": "qima_output_1k", "input_image_count": float64(0)}, facts)
+
+	// Synchronous submit parsing and legacy ratio settlement preserve the mapped image profile.
+	submitCtx := map[string]any{"model": declared, "upstreamModel": upstream, "publicTaskId": "task_public", "requestBody": request}
+	result := map[string]any{
+		"output": map[string]any{"results": []any{map[string]any{"url": "https://cdn.example/cat.png"}}},
+		"usage":  map[string]any{"output_image_count": 1, "output_image_type": "qima_output_2k", "input_image_count": 0},
+	}
+	parsed, err := plugin.Engine.Call(t.Context(), "parseSubmitResponse", submitCtx, map[string]any{"statusCode": 200, "body": result})
+	require.NoError(t, err)
+	parsedObj := alibabaObject(t, parsed)
+	assert.Equal(t, "task_public", parsedObj["taskId"])
+	assert.Equal(t, "SUCCESS", parsedObj["immediate"].(map[string]any)["status"])
+	ratios, err := plugin.Engine.Call(t.Context(), "extractUsageOnSubmit", submitCtx, result)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"image_count": float64(1)}, alibabaObject(t, ratios))
+
+	// Completion only has the two stored model names, without the request.
+	task := map[string]any{"model": declared, "upstreamModel": upstream}
+	actual, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", task, map[string]any{"status": "SUCCESS"}, result)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"image_count": float64(1), "output_image_type": "qima_output_2k", "input_image_count": float64(0)}, alibabaObject(t, actual))
+
+	// A known Wan video mapping takes precedence over the declared image model.
+	videoDesc, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+		"model": declared, "upstreamModel": "wan3.0-video", "baseUrl": "https://dashscope.aliyuncs.com", "apiKey": "key",
+		"requestBody": map[string]any{"model": declared, "prompt": "a cat"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "https://dashscope.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis", alibabaObject(t, videoDesc)["url"])
+
+	for _, tc := range []struct {
+		target  string
+		count   int
+		wantErr string
+	}{
+		{upstream, 7, "n must be an integer between 1 and 6"},
+		{"qwen-image-plus", 2, "n must be 1 for this model"},
+	} {
+		_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+			"model": declared, "upstreamModel": tc.target, "requestBody": map[string]any{"model": declared, "prompt": "a cat", "n": tc.count},
+		})
+		require.ErrorContains(t, err, tc.wantErr)
+	}
 }
 
 // OpenAI image requests map onto the DashScope services the models support,
@@ -1588,5 +1675,156 @@ func TestAlibabaOpenAIImageCountDerivationAndRender(t *testing.T) {
 		assert.Equal(t, map[string]any{"b64_json": "QUFB"}, data[1])
 		// metadata keeps the upstream body so clients still see DashScope usage.
 		assert.Equal(t, float64(2), rendered["metadata"].(map[string]any)["usage"].(map[string]any)["image_count"])
+	})
+}
+
+// yunai fork: verify HappyWan Prime 4K/HDR, HappyWan official parameters, split
+// billing facts vs ratio billing, and HappyHorse 1.0 T2V compatibility.
+func TestAlibabaHappyWanAndHappyHorseFork(t *testing.T) {
+	plugin := newAlibabaPlugin(t)
+	const clip = "https://cdn.example/clip.mp4"
+	const img = "https://cdn.example/ref.png"
+
+	t.Run("happywan-prime supports 4K, HDR, UHD/DCI, and official parameters", func(t *testing.T) {
+		body, facts, url := submitAlibabaRequest(t, plugin, "happywan-prime", map[string]any{
+			"model":               "happywan-prime",
+			"prompt":              "cinematic aerial view",
+			"duration":            8,
+			"resolution":          "4k",
+			"ratio":               "DCI",
+			"dynamic_range":       "HDR",
+			"output_format":       "mp4",
+			"return_last_frame":   true,
+			"reference_task_type": "reference",
+			"media":               []any{map[string]any{"type": "reference_video", "url": clip}},
+		})
+		assert.Equal(t, "https://dashscope.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis", url)
+		params := body["parameters"].(map[string]any)
+		assert.Equal(t, "4K", params["resolution"])
+		assert.Equal(t, "DCI", params["ratio"])
+		assert.Equal(t, "hdr", params["dynamic_range"])
+		assert.Equal(t, "mp4", params["output_format"])
+		assert.Equal(t, true, params["return_last_frame"])
+		assert.Equal(t, "reference", params["reference_task_type"])
+		assert.NotContains(t, params, "prompt_extend")
+		assert.Equal(t, map[string]any{
+			"seconds":             float64(8),
+			"input_video_seconds": float64(45),
+			"resolution":          "4K",
+			"dynamic_range":       "hdr",
+		}, facts)
+
+		// billing_ratios must never emit both seconds and input_video_seconds together.
+		ratioVal, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+			"model":         "happywan-prime",
+			"upstreamModel": "happywan-prime",
+			"usagePurpose":  "billing_ratios",
+			"requestBody": map[string]any{
+				"model":         "happywan-prime",
+				"prompt":        "cinematic",
+				"duration":      8,
+				"resolution":    "4K",
+				"dynamic_range": "hdr",
+				"media":         []any{map[string]any{"type": "reference_video", "url": clip}},
+			},
+		})
+		require.NoError(t, err)
+		ratios := alibabaObject(t, ratioVal)
+		assert.Equal(t, float64(45), ratios["seconds"])
+		assert.NotContains(t, ratios, "input_video_seconds")
+		assert.InDelta(t, 3.3/0.45, ratios["resolution-4K"], 1e-6)
+	})
+
+	t.Run("happywan-prime maps 4K sizes and 16:9 ratio to UHD", func(t *testing.T) {
+		body, facts, _ := submitAlibabaRequest(t, plugin, "happywan-prime", map[string]any{
+			"model":  "happywan-prime",
+			"prompt": "ocean waves",
+			"size":   "3840x2160",
+		})
+		params := body["parameters"].(map[string]any)
+		assert.Equal(t, "4K", params["resolution"])
+		assert.Equal(t, "UHD", params["ratio"])
+		assert.Equal(t, "4K", facts["resolution"])
+		assert.Equal(t, "sdr", facts["dynamic_range"])
+
+		body2, _, _ := submitAlibabaRequest(t, plugin, "happywan-prime", map[string]any{
+			"model":      "happywan-prime",
+			"prompt":     "ocean waves",
+			"resolution": "4K",
+			"ratio":      "16:9",
+		})
+		assert.Equal(t, "UHD", body2["parameters"].(map[string]any)["ratio"])
+	})
+
+	t.Run("happywan edit and extend reference_task_type constraints", func(t *testing.T) {
+		body, facts, _ := submitAlibabaRequest(t, plugin, "happywan", map[string]any{
+			"model":               "happywan",
+			"prompt":              "change sky to sunset",
+			"duration":            -1,
+			"reference_task_type": "edit",
+			"media":               []any{map[string]any{"type": "reference_video", "url": clip}},
+		})
+		assert.Equal(t, "edit", body["parameters"].(map[string]any)["reference_task_type"])
+		assert.Equal(t, float64(45), facts["seconds"])
+		assert.Equal(t, float64(45), facts["input_video_seconds"])
+
+		bodyExt, _, _ := submitAlibabaRequest(t, plugin, "happywan-prime", map[string]any{
+			"model":               "happywan-prime",
+			"prompt":              "continue camera pan",
+			"duration":            6,
+			"reference_task_type": "extend",
+			"media":               []any{map[string]any{"type": "reference_video", "url": clip}},
+		})
+		assert.Equal(t, "extend", bodyExt["parameters"].(map[string]any)["reference_task_type"])
+	})
+
+	t.Run("rejects invalid HappyWan parameter combinations", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			model   string
+			request map[string]any
+			wantErr string
+		}{
+			{"4K on standard happywan", "happywan", map[string]any{"prompt": "cat", "resolution": "4K"}, "resolution must be"},
+			{"4K on happywan-prime-us", "happywan-prime-us", map[string]any{"prompt": "cat", "resolution": "4K"}, "resolution must be"},
+			{"HDR on 1080P", "happywan-prime", map[string]any{"prompt": "cat", "resolution": "1080P", "dynamic_range": "hdr"}, "only supported with 4K"},
+			{"dynamic_range on happywan", "happywan", map[string]any{"prompt": "cat", "dynamic_range": "sdr"}, "does not support dynamic_range"},
+			{"mov output on 4K", "happywan-prime", map[string]any{"prompt": "cat", "resolution": "4K", "output_format": "mov"}, "only supports mp4"},
+			{"UHD ratio on 1080P", "happywan-prime", map[string]any{"prompt": "cat", "resolution": "1080P", "ratio": "UHD"}, "ratio must be"},
+			{"edit requires duration -1", "happywan", map[string]any{"prompt": "cat", "duration": 5, "reference_task_type": "edit", "media": []any{map[string]any{"type": "reference_video", "url": clip}}}, "requires duration -1"},
+			{"edit requires ratio adaptive", "happywan", map[string]any{"prompt": "cat", "duration": -1, "ratio": "16:9", "reference_task_type": "edit", "media": []any{map[string]any{"type": "reference_video", "url": clip}}}, "requires ratio adaptive"},
+			{"extend rejects non-video media", "happywan-prime", map[string]any{"prompt": "cat", "reference_task_type": "extend", "media": []any{map[string]any{"type": "reference_video", "url": clip}, map[string]any{"type": "reference_image", "url": img}}}, "only accepts reference_video"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := maps.Clone(tc.request)
+				req["model"] = tc.model
+				_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{"upstreamModel": tc.model, "requestBody": req})
+				require.ErrorContains(t, err, tc.wantErr)
+			})
+		}
+	})
+
+	t.Run("happyhorse-1.0-t2v preserves dedicated contract without Wan-only params", func(t *testing.T) {
+		body, facts, url := submitAlibabaRequest(t, plugin, "happyhorse-1.0-t2v", map[string]any{
+			"model":      "happyhorse-1.0-t2v",
+			"prompt":     "a galloping horse",
+			"resolution": "720P",
+			"ratio":      "9:21",
+			"duration":   12,
+			"watermark":  false,
+			"seed":       42,
+			"audio":      true,
+			"shot_type":  "multi",
+		})
+		assert.Equal(t, "https://dashscope.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis", url)
+		assert.Equal(t, map[string]any{"prompt": "a galloping horse"}, body["input"])
+		assert.Equal(t, map[string]any{
+			"resolution": "720P",
+			"ratio":      "9:21",
+			"duration":   float64(12),
+			"watermark":  false,
+			"seed":       float64(42),
+		}, body["parameters"])
+		assert.Equal(t, map[string]any{"seconds": float64(12), "resolution": "720P"}, facts)
 	})
 }
