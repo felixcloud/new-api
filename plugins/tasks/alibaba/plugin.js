@@ -285,7 +285,7 @@ export const meta = {
     en: "Alibaba Cloud Bailian image and video generation (Wan, HappyWan, Qwen-Image, Z-Image)",
     zh: "阿里云百炼图片与视频生成（万相、HappyWan、千问图像、Z-Image）",
   },
-  version: "1.6.0",
+  version: "1.6.1",
   author: { name: "QuantumNous" },
   channelTypes: [17],
   // Literal metadata also supports the dashboard's static script preview.
@@ -887,11 +887,12 @@ function normalizeRequest(value) {
     req.metadata = Object.assign({}, metadata, { parameters: parameters });
     objectValue(metadata.input, "metadata.input");
   }
-  const duration = parameters.duration ?? req.duration ?? req.seconds ?? (req.auto_duration === true ? -1 : undefined);
+  const duration = parameters.duration ?? metadata.duration ?? req.duration ?? req.seconds ?? (req.auto_duration === true ? -1 : undefined);
   for (const key of ["duration", "seconds"]) {
     if (Number(req[key]) === -1) delete req[key];
   }
   if (Number(parameters.duration) === -1) delete parameters.duration;
+  if (req.metadata && Number(req.metadata.duration) === -1) delete req.metadata.duration;
   if (Number(duration) === -1) {
     req.auto_duration = true;
     delete req.duration;
@@ -899,6 +900,7 @@ function normalizeRequest(value) {
   } else delete req.auto_duration;
   // Normalize enum facts for host validation against the model's usage schema.
   if (req.resolution != null) req.resolution = normalizeResolution(req.resolution);
+  if (req.metadata && req.metadata.resolution != null) req.metadata.resolution = normalizeResolution(req.metadata.resolution);
   if (parameters.resolution != null) parameters.resolution = normalizeResolution(parameters.resolution);
   return req;
 }
@@ -929,8 +931,9 @@ function videoSize(value) {
 }
 
 function videoAction(req) {
-  const input = objectValue((req.metadata || {}).input, "metadata.input");
-  for (const source of [req, input]) {
+  const metadata = objectValue(req.metadata, "metadata");
+  const input = objectValue(metadata.input, "metadata.input");
+  for (const source of [req, metadata, input]) {
     if (
       firstImage(source) ||
       trimmed(source.img_url) ||
@@ -952,6 +955,7 @@ function convert(ctx) {
   const input = {};
   for (const key of ["prompt", "negative_prompt", "img_url", "image_url", "first_frame_url", "last_frame_url", "audio_url", "template", "media"]) {
     if (req[key] !== undefined) input[key] = req[key];
+    if (key !== "prompt" && metadata[key] !== undefined) input[key] = metadata[key];
   }
   const image = firstImage(req);
   if (image && input.img_url === undefined) input.img_url = image;
@@ -973,6 +977,7 @@ function convert(ctx) {
     "output_format",
   ]) {
     if (req[key] !== undefined) parameters[key] = req[key];
+    if (metadata[key] !== undefined) parameters[key] = metadata[key];
   }
   Object.assign(parameters, nativeParameters);
   for (const key of ["prompt_extend", "watermark", "audio", "return_last_frame"]) {
@@ -982,7 +987,7 @@ function convert(ctx) {
   if (parameters.seed != null && (!Number.isInteger(parameters.seed) || parameters.seed < (profile.kind === "all" ? -1 : 0) || parameters.seed > 2147483647))
     throw new Error("seed must be an integer between " + (profile.kind === "all" ? -1 : 0) + " and 2147483647");
 
-  const sizeValue = nativeParameters.size ?? req.size;
+  const sizeValue = nativeParameters.size ?? metadata.size ?? req.size;
   const size = sizeValue == null || sizeValue === "" ? {} : videoSize(sizeValue);
   let resolution = normalizeResolution(parameters.resolution ?? size.resolution ?? profile.defaultResolution);
   let ratio = parameters.ratio ?? size.ratio ?? (profile.kind === "all" ? "adaptive" : "16:9");
@@ -1036,7 +1041,7 @@ function convert(ctx) {
     else delete parameters.ratio; // Image-derived aspect ratios are not configurable.
   }
 
-  const rawDuration = nativeParameters.duration ?? (req.auto_duration === true ? -1 : (req.duration ?? req.seconds));
+  const rawDuration = nativeParameters.duration ?? metadata.duration ?? (req.auto_duration === true ? -1 : (req.duration ?? req.seconds));
   if (rawDuration != null && ((typeof rawDuration !== "number" && typeof rawDuration !== "string") || String(rawDuration).trim() === ""))
     throw new Error("duration must be a number");
   const duration = rawDuration == null ? 5 : Number(rawDuration);

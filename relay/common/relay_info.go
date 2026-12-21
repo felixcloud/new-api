@@ -1122,6 +1122,7 @@ func (t *TaskSubmitReq) UnmarshalJSON(data []byte) error {
 			var metadataObj map[string]any
 			if err := common.Unmarshal([]byte(metadataStr), &metadataObj); err == nil {
 				t.Metadata = metadataObj
+				forkMergeTopLevelTaskParams(data, t) // yunai fork
 				return nil
 			}
 		}
@@ -1132,6 +1133,7 @@ func (t *TaskSubmitReq) UnmarshalJSON(data []byte) error {
 		}
 	}
 
+	forkMergeTopLevelTaskParams(data, t) // yunai fork
 	return nil
 }
 func (t *TaskSubmitReq) UnmarshalMetadata(v any) error {

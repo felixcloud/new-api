@@ -1827,4 +1827,76 @@ func TestAlibabaHappyWanAndHappyHorseFork(t *testing.T) {
 		}, body["parameters"])
 		assert.Equal(t, map[string]any{"seconds": float64(12), "resolution": "720P"}, facts)
 	})
+
+	t.Run("/v1/video/generations preserves top-level and flat metadata resolution/dynamic_range", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			model          string
+			rawJSON        string
+			wantResolution string
+			wantRatio      string
+			wantDR         string
+		}{
+			{
+				name:           "top-level lowercase 480p on happywan",
+				model:          "happywan",
+				rawJSON:        `{"model":"happywan","prompt":"a red ball","duration":4,"resolution":"480p"}`,
+				wantResolution: "480P",
+				wantRatio:      "adaptive",
+			},
+			{
+				name:           "flat metadata lowercase 480p on happywan-prime",
+				model:          "happywan-prime",
+				rawJSON:        `{"model":"happywan-prime","prompt":"a red ball","duration":4,"metadata":{"resolution":"480p","ratio":"16:9"}}`,
+				wantResolution: "480P",
+				wantRatio:      "16:9",
+				wantDR:         "sdr",
+			},
+			{
+				name:           "top-level 4k hdr on happywan-prime",
+				model:          "happywan-prime",
+				rawJSON:        `{"model":"happywan-prime","prompt":"a red ball","duration":4,"resolution":"4k","dynamic_range":"HDR","ratio":"16:9"}`,
+				wantResolution: "4K",
+				wantRatio:      "UHD",
+				wantDR:         "hdr",
+			},
+			{
+				name:           "metadata.parameters overrides flat metadata and top-level",
+				model:          "happywan",
+				rawJSON:        `{"model":"happywan","prompt":"a red ball","duration":4,"resolution":"1080p","metadata":{"resolution":"720p","parameters":{"resolution":"480p"}}}`,
+				wantResolution: "480P",
+				wantRatio:      "adaptive",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				info := &relaycommon.RelayInfo{
+					ChannelMeta:     &relaycommon.ChannelMeta{ChannelBaseUrl: "https://dashscope.aliyuncs.com", UpstreamModelName: tc.model},
+					OriginModelName: tc.model,
+					TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_public"},
+				}
+				adaptor := taskplugin.New(plugin)
+				adaptor.Init(info)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/video/generations", strings.NewReader(tc.rawJSON))
+				c.Request.Header.Set("Content-Type", "application/json")
+				require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+				reader, err := adaptor.BuildRequestBody(c, info)
+				require.NoError(t, err)
+				encoded, err := io.ReadAll(reader)
+				require.NoError(t, err)
+				var body map[string]any
+				require.NoError(t, common.Unmarshal(encoded, &body))
+				params := body["parameters"].(map[string]any)
+				assert.Equal(t, tc.wantResolution, params["resolution"])
+				assert.Equal(t, tc.wantRatio, params["ratio"])
+				assert.Equal(t, float64(4), params["duration"])
+				facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantResolution, facts["resolution"])
+				if tc.wantDR != "" {
+					assert.Equal(t, tc.wantDR, facts["dynamic_range"])
+				}
+			})
+		}
+	})
 }
