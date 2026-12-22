@@ -14,6 +14,7 @@ const VIDEO_MODELS = {
   "doubao-seedance-2-0-fast-260128": { resolutions: ["480p", "720p"], maxDuration: 15, videoInput: true },
   "doubao-seedance-2-0-mini-260615": { resolutions: ["480p", "720p"], maxDuration: 15, videoInput: true },
   "doubao-seedance-2-5-260628": { resolutions: ["480p", "720p", "1080p"], maxDuration: 30, videoInput: true },
+  "doubao-seedance-2-6-261215": { resolutions: ["720p", "1080p", "4k"], maxDuration: 30, videoInput: true }, // yunai fork
 };
 // Every Ark resolution tier; an endpoint ID reached through channel mapping
 // without a declared profile keeps them all and the longest Seedance duration.
@@ -325,7 +326,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.5.1",
+  version: "1.6.0", // yunai fork
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: Object.keys(VIDEO_MODELS).concat(Object.keys(IMAGE_MODELS)),
@@ -405,12 +406,21 @@ function rewriteDraftTaskContent(content, originTasks) {
   });
 }
 
+function parseVideoSize(value) {
+  const match = /^(\d+)\s*[xX×*]\s*(\d+)$/.exec(trimmed(value));
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+  return { width: width, height: height };
+}
+
 function normalizeResolution(value) {
   const raw = trimmed(value).toLowerCase();
-  if (["480p", "720p", "1080p", "4k"].includes(raw)) return raw;
-  const parts = raw.replace("*", "x").split("x");
-  if (parts.length !== 2) return "720p";
-  const max = Math.max(Number(parts[0]), Number(parts[1]));
+  if (SEEDANCE_RESOLUTIONS.includes(raw)) return raw;
+  const dims = parseVideoSize(raw);
+  if (!dims) return "720p";
+  const max = Math.max(dims.width, dims.height);
   if (max >= 3840) return "4k";
   if (max >= 1920) return "1080p";
   if (max >= 1280) return "720p";
@@ -438,9 +448,14 @@ function videoResolution(ctx) {
   const req = ctx.requestBody || {};
   const metadata = req.vendorBody || req.metadata || {};
   const profile = videoProfile(ctx);
-  const raw = trimmed(metadata.resolution || req.size).toLowerCase();
-  const recognized = SEEDANCE_RESOLUTIONS.includes(raw) || raw.replace("*", "x").split("x").length === 2;
-  if (!recognized) return profile.resolutions.includes("1080p") ? "1080p" : profile.resolutions[profile.resolutions.length - 1];
+  const explicitRes = trimmed(metadata.resolution) || trimmed(req.resolution); // yunai fork
+  const raw = (explicitRes || trimmed(req.size)).toLowerCase();
+  const recognized = SEEDANCE_RESOLUTIONS.includes(raw) || parseVideoSize(raw) !== null;
+  if (!recognized) {
+    if (explicitRes)
+      throw new Error(trimmed(ctx.upstreamModel || ctx.model) + " resolution must be one of " + profile.resolutions.join(", "));
+    return profile.resolutions.includes("1080p") ? "1080p" : profile.resolutions[profile.resolutions.length - 1];
+  }
   const resolution = normalizeResolution(raw);
   if (!profile.resolutions.includes(resolution))
     throw new Error(trimmed(ctx.upstreamModel || ctx.model) + " resolution must be one of " + profile.resolutions.join(", "));
@@ -466,6 +481,11 @@ function estimateTokens(seconds, resolution) {
 function videoInputRatio(model, resolution, content) {
   const video = hasVideo(content);
   const res = trimmed(resolution).toLowerCase();
+  if (model === "doubao-seedance-2-6-261215") { // yunai fork
+    if (res === "1080p") return video ? 46 / 70 : 77 / 70;
+    if (res === "4k") return video ? 19 / 70 : 31 / 70;
+    return video ? 42 / 70 : 1;
+  }
   if (model === "doubao-seedance-2-5-260628") {
     if (res === "1080p") return video ? 7.0 / 10.7 : 11.7 / 10.7;
     return video ? 42 / 70 : 1;
@@ -862,6 +882,15 @@ export function buildSubmitRequest(ctx) {
   // The host protocols map the prompt, images and seconds onto Ark's fields.
   const metadata = req.metadata || {};
   const body = Object.assign({ model: req.model || "", content: [] }, metadata);
+  // yunai fork: forward top-level Ark video options from /v1/videos when absent in metadata,
+  // and normalize resolution (lowercase 480p/720p/1080p/4k; map WxH size when resolution is omitted).
+  for (const key of ["resolution", "ratio", "generate_audio", "watermark", "seed", "return_last_frame", "camera_fixed", "service_tier", "execution_expires_after"]) {
+    if (body[key] === undefined && req[key] !== undefined && req[key] !== null) body[key] = req[key];
+  }
+  const rawRes = (trimmed(body.resolution) || trimmed(req.size)).toLowerCase();
+  if (SEEDANCE_RESOLUTIONS.includes(rawRes) || parseVideoSize(rawRes) !== null) {
+    body.resolution = normalizeResolution(rawRes);
+  }
   const imageContent = [];
   const images = Array.isArray(req.images) ? req.images : [];
   for (const url of images) imageContent.push({ type: "image_url", image_url: { url: url } });
@@ -958,7 +987,8 @@ export function extractUsage(ctx) {
   const req = ctx.requestBody || {};
   const metadata = req.vendorBody || req.metadata || {};
   if (ctx.usagePurpose === "billing_ratios") {
-    const ratio = videoInputRatio(ctx.upstreamModel || ctx.model, metadata.resolution, metadata.content);
+    const rawRes = trimmed(metadata.resolution) || trimmed(req.resolution) || trimmed(req.size); // yunai fork
+    const ratio = videoInputRatio(ctx.upstreamModel || ctx.model, rawRes ? normalizeResolution(rawRes) : "", metadata.content);
     return ratio === 1 ? null : { video_input_ratio: ratio };
   }
   const profile = videoProfile(ctx);

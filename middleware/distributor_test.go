@@ -619,3 +619,17 @@ func TestSharedEndpointRebindsToBoundNewAPIExtension(t *testing.T) {
 	assert.Equal(t, "alpha", c.GetString("task_plugin_key"), "the first bound candidate executes regardless of the earlier pin")
 	assert.Equal(t, "alpha", c.MustGet(jsplugin.ContextKeyPinnedEndpoint).(jsplugin.PinnedEndpoint).Plugin.Meta.Key)
 }
+
+// yunai fork: retrying from a type-61 channel onto a non-plugin channel on /v1/video/generations
+// (where expected_task_plugin_key is empty) must clear the previous attempt's task_plugin_key.
+func TestSetupContextClearsStaleTaskPluginKeyAcrossRetryFork(t *testing.T) {
+	c, _ := gin.CreateTestContext(nil)
+	pluginCh := &model.Channel{Id: 3, Type: constant.ChannelTypeTaskPlugin, Key: "k-doubao"}
+	pluginCh.SetSetting(dto.ChannelSettings{TaskPluginKey: "doubao"})
+	require.Nil(t, SetupContextForSelectedChannel(c, pluginCh, "doubao-seedance-2-6-261215"))
+	assert.Equal(t, "doubao", c.GetString("task_plugin_key"))
+
+	fallbackCh := &model.Channel{Id: 4, Type: constant.ChannelTypeOpenAI, Key: "k-openai"}
+	require.Nil(t, SetupContextForSelectedChannel(c, fallbackCh, "doubao-seedance-2-6-261215"))
+	assert.Empty(t, c.GetString("task_plugin_key"))
+}

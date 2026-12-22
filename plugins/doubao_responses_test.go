@@ -384,6 +384,7 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		fast20 = "doubao-seedance-2-0-fast-260128"
 		mini20 = "doubao-seedance-2-0-mini-260615"
 		v25    = "doubao-seedance-2-5-260628"
+		v26    = "doubao-seedance-2-6-261215" // yunai fork
 	)
 	families := []struct {
 		models      []string
@@ -395,6 +396,7 @@ func TestDoubaoSeedanceUsageFacts(t *testing.T) {
 		{[]string{v20}, []string{"480p", "720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{fast20, mini20}, []string{"480p", "720p"}, []string{"resolution", "tokens", "video_input"}},
 		{[]string{v25}, []string{"480p", "720p", "1080p"}, []string{"resolution", "tokens", "video_input"}},
+		{[]string{v26}, []string{"720p", "1080p", "4k"}, []string{"resolution", "tokens", "video_input"}}, // yunai fork
 	}
 	profiled := make([]string, 0, len(plugin.Meta.Models))
 	for _, family := range families {
@@ -1323,5 +1325,242 @@ func TestDoubaoNativeOfficialBodies(t *testing.T) {
 		_, err = call([]string{"parseSubmitResponse"}, map[string]any{"upstreamModel": lite, "publicTaskId": "task_public", "requestBody": synchronous["requestBody"]},
 			map[string]any{"body": map[string]any{"error": map[string]any{"code": "AuthenticationError", "message": "the API key is invalid"}}})
 		require.ErrorContains(t, err, "AuthenticationError: the API key is invalid")
+	})
+}
+
+// yunai fork: Seedance 2.6 (doubao-seedance-2-6-261215) supports 720p/1080p/4k (no 480p)
+// and 4-30s / -1 duration across /v1/video/generations, /v1/videos, and /v1/responses.
+func TestDoubaoSeedance26Fork(t *testing.T) {
+	registry, plugin := newDoubaoPlugin(t)
+	const model = "doubao-seedance-2-6-261215"
+
+	t.Run("protocol routing claims video and responses but not images", func(t *testing.T) {
+		binding, found := registry.Generation().LookupEndpoint(http.MethodPost, "/v1/videos", model)
+		require.True(t, found)
+		assert.Equal(t, "openai_video", binding.Protocol)
+
+		binding, found = registry.Generation().LookupEndpoint(http.MethodPost, "/v1/responses", model)
+		require.True(t, found)
+		assert.Equal(t, "openai_responses", binding.Protocol)
+
+		_, found = registry.Generation().LookupEndpoint(http.MethodPost, "/v1/images/generations", model)
+		assert.False(t, found)
+	})
+
+	t.Run("/v1/video/generations maps 720p/1080p/4k and 4-30s and rejects 480p", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			rawJSON        string
+			wantResolution any
+			wantDuration   any
+			wantRatio      any
+			wantFacts      map[string]any
+			wantErr        string
+		}{
+			{
+				name:           "top-level 720P and 4s",
+				rawJSON:        `{"model":"doubao-seedance-2-6-261215","prompt":"a cat","resolution":"720P","duration":4}`,
+				wantResolution: "720p",
+				wantDuration:   float64(4),
+				wantFacts:      map[string]any{"tokens": float64(4 * 21600), "resolution": "720p", "video_input": "none"},
+			},
+			{
+				name:           "top-level 1080p and 15s",
+				rawJSON:        `{"model":"doubao-seedance-2-6-261215","prompt":"a cat","resolution":"1080p","duration":15}`,
+				wantResolution: "1080p",
+				wantDuration:   float64(15),
+				wantFacts:      map[string]any{"tokens": float64(15 * 48600), "resolution": "1080p", "video_input": "none"},
+			},
+			{
+				name:           "top-level uppercase 4K and 30s with ratio",
+				rawJSON:        `{"model":"doubao-seedance-2-6-261215","prompt":"a cat","resolution":"4K","ratio":"16:9","duration":30}`,
+				wantResolution: "4k",
+				wantDuration:   float64(30),
+				wantRatio:      "16:9",
+				wantFacts:      map[string]any{"tokens": float64(30 * 194400), "resolution": "4k", "video_input": "none"},
+			},
+			{
+				name:           "size 3840x2160 maps to 4k",
+				rawJSON:        `{"model":"doubao-seedance-2-6-261215","prompt":"a cat","size":"3840x2160","seconds":"10"}`,
+				wantResolution: "4k",
+				wantDuration:   float64(10),
+				wantFacts:      map[string]any{"tokens": float64(10 * 194400), "resolution": "4k", "video_input": "none"},
+			},
+			{
+				name:           "metadata.resolution overrides top-level and metadata duration -1 reserves 30s",
+				rawJSON:        `{"model":"doubao-seedance-2-6-261215","prompt":"a cat","resolution":"1080p","metadata":{"resolution":"720P","duration":-1}}`,
+				wantResolution: "720p",
+				wantDuration:   float64(-1),
+				wantFacts:      map[string]any{"tokens": float64(30 * 21600), "resolution": "720p", "video_input": "none"},
+			},
+			{
+				name:           "reference video sets video_input=video",
+				rawJSON:        `{"model":"doubao-seedance-2-6-261215","prompt":"extend","resolution":"1080p","duration":6,"metadata":{"content":[{"type":"video_url","video_url":{"url":"https://cdn.example/ref.mp4"},"role":"reference_video"}]}}`,
+				wantResolution: "1080p",
+				wantDuration:   float64(6),
+				wantFacts:      map[string]any{"tokens": float64(6 * 48600), "resolution": "1080p", "video_input": "video"},
+			},
+			{
+				name:    "rejects 480p",
+				rawJSON: `{"model":"doubao-seedance-2-6-261215","prompt":"a cat","resolution":"480p","duration":5}`,
+				wantErr: model + " resolution must be one of 720p, 1080p, 4k",
+			},
+			{
+				name:    "rejects 480p size",
+				rawJSON: `{"model":"doubao-seedance-2-6-261215","prompt":"a cat","size":"854x480","duration":5}`,
+				wantErr: model + " resolution must be one of 720p, 1080p, 4k",
+			},
+			{
+				name:    "rejects unsupported 8k resolution",
+				rawJSON: `{"model":"doubao-seedance-2-6-261215","prompt":"a cat","resolution":"8k","duration":5}`,
+				wantErr: model + " resolution must be one of 720p, 1080p, 4k",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				info := &relaycommon.RelayInfo{
+					ChannelMeta:     &relaycommon.ChannelMeta{ChannelBaseUrl: doubaoBaseURL, UpstreamModelName: model},
+					OriginModelName: model,
+					TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_public"},
+				}
+				adaptor := taskplugin.New(plugin)
+				adaptor.Init(info)
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/video/generations", strings.NewReader(tc.rawJSON))
+				c.Request.Header.Set("Content-Type", "application/json")
+				taskErr := adaptor.ValidateRequestAndSetAction(c, info)
+				if tc.wantErr != "" {
+					require.NotNil(t, taskErr)
+					assert.Equal(t, http.StatusBadRequest, taskErr.StatusCode)
+					assert.Contains(t, taskErr.Message, tc.wantErr)
+					return
+				}
+				require.Nil(t, taskErr)
+				reader, err := adaptor.BuildRequestBody(c, info)
+				require.NoError(t, err)
+				encoded, err := io.ReadAll(reader)
+				require.NoError(t, err)
+				var body map[string]any
+				require.NoError(t, common.Unmarshal(encoded, &body))
+				assert.Equal(t, model, body["model"])
+				assert.Equal(t, tc.wantResolution, body["resolution"])
+				assert.Equal(t, tc.wantDuration, body["duration"])
+				if tc.wantRatio != nil {
+					assert.Equal(t, tc.wantRatio, body["ratio"])
+				}
+				facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantFacts, alibabaObject(t, facts))
+			})
+		}
+	})
+
+	t.Run("/v1/videos forwards top-level resolution, ratio, and 4-30s / -1 duration", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			value          map[string]any
+			wantResolution any
+			wantDuration   any
+			wantRatio      any
+			wantTokens     float64
+			wantErr        string
+		}{
+			{
+				name:           "top-level 4K and 30s",
+				value:          map[string]any{"model": model, "prompt": "a cat", "resolution": "4K", "ratio": "16:9", "seconds": 30},
+				wantResolution: "4k",
+				wantDuration:   float64(30),
+				wantRatio:      "16:9",
+				wantTokens:     30 * 194400,
+			},
+			{
+				name:           "duration -1 reserves 30s at 720p",
+				value:          map[string]any{"model": model, "prompt": "a cat", "resolution": "720p", "duration": -1},
+				wantResolution: "720p",
+				wantDuration:   float64(-1),
+				wantTokens:     30 * 21600,
+			},
+			{
+				name:    "top-level 480p rejected",
+				value:   map[string]any{"model": model, "prompt": "a cat", "resolution": "480p", "seconds": 5},
+				wantErr: model + " resolution must be one of 720p, 1080p, 4k",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				intent, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{
+					"model": model, "body": map[string]any{"kind": "json", "value": tc.value},
+				})
+				require.NoError(t, err)
+				driver := map[string]any{
+					"model": model, "upstreamModel": model, "baseUrl": doubaoBaseURL, "apiKey": "k",
+					"requestBody": alibabaObject(t, intent)["requestBody"],
+				}
+				sent, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", driver)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				body := alibabaObject(t, sent)["body"].(map[string]any)
+				assert.Equal(t, tc.wantResolution, body["resolution"])
+				assert.Equal(t, tc.wantDuration, body["duration"])
+				if tc.wantRatio != nil {
+					assert.Equal(t, tc.wantRatio, body["ratio"])
+				}
+				driver["usagePurpose"] = "facts"
+				facts, err := plugin.Engine.Call(t.Context(), "extractUsage", driver)
+				require.NoError(t, err)
+				assert.InDelta(t, tc.wantTokens, alibabaObject(t, facts)["tokens"], 1e-6)
+			})
+		}
+	})
+
+	t.Run("billing_ratios and completion overlay follow Seedance 2.6 tiers", func(t *testing.T) {
+		videoRef := []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": "https://cdn.example/ref.mp4"}}}
+		for _, tc := range []struct {
+			name    string
+			res     string
+			content []any
+			want    *float64
+		}{
+			{"720p no video", "720p", nil, nil},
+			{"720p with video", "720p", videoRef, common.GetPointer(42.0 / 70.0)},
+			{"1080p no video", "1080p", nil, common.GetPointer(77.0 / 70.0)},
+			{"1080p with video", "1080p", videoRef, common.GetPointer(46.0 / 70.0)},
+			{"4k no video", "4K", nil, common.GetPointer(31.0 / 70.0)},
+			{"4k with video", "4k", videoRef, common.GetPointer(19.0 / 70.0)},
+		} {
+			meta := map[string]any{"resolution": tc.res}
+			if tc.content != nil {
+				meta["content"] = tc.content
+			}
+			val, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+				"model": model, "upstreamModel": model, "usagePurpose": "billing_ratios",
+				"requestBody": map[string]any{"model": model, "metadata": meta},
+			})
+			require.NoError(t, err, tc.name)
+			if tc.want == nil {
+				assert.Nil(t, val, tc.name)
+			} else {
+				assert.InDelta(t, *tc.want, alibabaObject(t, val)["video_input_ratio"], 1e-9, tc.name)
+			}
+		}
+
+		queryCtx := map[string]any{"model": model, "upstreamModel": model, "action": "text_to_video"}
+		for _, tc := range []struct {
+			res  string
+			want map[string]any
+		}{
+			{"4k", map[string]any{"tokens": float64(972000), "resolution": "4k"}},
+			{"1080p", map[string]any{"tokens": float64(243000), "resolution": "1080p"}},
+			{"480p", map[string]any{"tokens": float64(48038)}},
+		} {
+			val, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", queryCtx, map[string]any{"status": "SUCCESS"}, map[string]any{
+				"status":  "succeeded",
+				"usage":   map[string]any{"completion_tokens": tc.want["tokens"]},
+				"content": map[string]any{"video_url": "https://cdn.example/v.mp4", "resolution": tc.res},
+			})
+			require.NoError(t, err, tc.res)
+			assert.Equal(t, tc.want, alibabaObject(t, val), tc.res)
+		}
 	})
 }

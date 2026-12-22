@@ -700,6 +700,10 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 		if executing := c.GetString("expected_task_plugin_key"); executing != "" {
 			c.Set("task_plugin_key", executing)
 		}
+	default:
+		if c.GetString("expected_task_plugin_key") == "" { // yunai fork
+			c.Set("task_plugin_key", "")
+		}
 	}
 	logTaskPluginChannelDecision(c, channel, modelName, "channel_selected", "")
 	paramOverride := channel.GetParamOverride()
