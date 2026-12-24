@@ -15,6 +15,7 @@ const VIDEO_MODELS = {
   "doubao-seedance-2-0-mini-260615": { resolutions: ["480p", "720p"], maxDuration: 15, videoInput: true },
   "doubao-seedance-2-5-260628": { resolutions: ["480p", "720p", "1080p"], maxDuration: 30, videoInput: true },
   "doubao-seedance-2-6-261215": { resolutions: ["720p", "1080p", "4k"], maxDuration: 30, videoInput: true }, // yunai fork
+  "doubao-seedance-2-6-flash-261215": { resolutions: ["480p", "720p", "1080p"], maxDuration: 30, videoInput: true }, // yunai fork
 };
 // Every Ark resolution tier; an endpoint ID reached through channel mapping
 // without a declared profile keeps them all and the longest Seedance duration.
@@ -326,7 +327,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation and Seedream image generation",
     zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
   },
-  version: "1.6.0", // yunai fork
+  version: "1.6.1", // yunai fork
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
   models: Object.keys(VIDEO_MODELS).concat(Object.keys(IMAGE_MODELS)),
@@ -481,6 +482,11 @@ function estimateTokens(seconds, resolution) {
 function videoInputRatio(model, resolution, content) {
   const video = hasVideo(content);
   const res = trimmed(resolution).toLowerCase();
+  if (model === "doubao-seedance-2-6-flash-261215") { // yunai fork
+    if (res === "480p") return video ? 19 / 28 : 31 / 28;
+    if (res === "1080p") return video ? 15 / 28 : 25 / 28;
+    return video ? 17 / 28 : 1;
+  }
   if (model === "doubao-seedance-2-6-261215") { // yunai fork
     if (res === "1080p") return video ? 46 / 70 : 77 / 70;
     if (res === "4k") return video ? 19 / 70 : 31 / 70;
