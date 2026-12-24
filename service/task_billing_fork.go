@@ -6,6 +6,7 @@ package service
 import (
 	"context"
 	"maps"
+	"math"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -16,8 +17,15 @@ import (
 // forkAnnotateTaskSubmitLog 补充任务提交日志: 倍率计费路径下写插件给出的计费事实;
 // 异步任务的提交日志只是预扣, 标 task_pending, 最终用量看完成时那条 task_settled 的结算日志。
 func forkAnnotateTaskSubmitLog(c *gin.Context, info *relaycommon.RelayInfo, task *model.Task, other *model.LogOther) {
-	if info.TieredBillingSnapshot == nil && len(info.TaskUsageFacts) > 0 {
+	var facts map[string]any
+	if info.TieredBillingSnapshot != nil {
+		facts = info.TieredBillingSnapshot.UsageFacts
+	} else if len(info.TaskUsageFacts) > 0 {
+		facts = info.TaskUsageFacts
 		other.SetPublic("usage_facts", info.TaskUsageFacts)
+	}
+	if sec, ok := facts["audio_seconds"].(float64); ok && !math.IsNaN(sec) && !math.IsInf(sec, 0) && sec >= 0 && sec <= 3600 {
+		other.SetPublic("audio_seconds", sec)
 	}
 	if !taskDeliveredInline(c, task) {
 		other.SetPublic("task_pending", true)

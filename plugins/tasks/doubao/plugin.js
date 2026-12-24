@@ -22,6 +22,17 @@ const VIDEO_MODELS = {
 const SEEDANCE_RESOLUTIONS = ["480p", "720p", "1080p", "4k"];
 const DEFAULT_VIDEO_PROFILE = { resolutions: SEEDANCE_RESOLUTIONS, maxDuration: 30, videoInput: true };
 
+// yunai fork: Seed-Audio capabilities from the Ark audio generation API
+// reference (/api/v3/contents/generations), not prices: maxDuration is the
+// longest single-track audio output in seconds (6 min), and
+// maxSeparationDuration is the cumulative 6-track ceiling (36 min).
+const AUDIO_MODELS = {
+  "doubao-seed-audio-1-5-261128": { maxDuration: 360, maxSeparationDuration: 2160 },
+};
+const DEFAULT_AUDIO_PROFILE = { maxDuration: 360, maxSeparationDuration: 2160 };
+const AUDIO_ACTIONS = ["text_to_audio", "reference_to_audio", "audio_separation", "video_dubbing"];
+const AUDIO_REQUEST_KEYS = ["output_format", "audio_config", "dubbing_config", "include", "watermark", "seed"];
+
 // Protocol capabilities from the Ark image generation API reference, not prices.
 // presets: accepted `size` resolution tiers; minPixels/maxPixels bound `WxH` sizes.
 // outputFormat/tools/fastPromptMode mirror the per-model support lists in the API
@@ -302,6 +313,42 @@ function seedanceUsageExamples(profile) {
 
 // One usage profile per distinct pricing shape of a capability table: models
 // whose schema and examples are identical share a profile.
+const AUDIO_USAGE_SCHEMA = {
+  // Billable audio duration in seconds (maxDuration / maxSeparationDuration
+  // reserved at submit; actual usage.duration_ms / 1000 settled on completion).
+  audio_seconds: {
+    type: "number",
+    unit: "second",
+    description: { en: "Audio generation unit price", zh: "音频生成单价" },
+  },
+  // Task mode; Seed-Audio prices text/reference, video-reference, dubbing, and separation separately.
+  task_type: {
+    enum: ["text_to_audio", "reference_audio", "reference_video", "video_dubbing", "audio_separation"],
+    enumLabels: {
+      text_to_audio: { en: "Text to audio", zh: "文生音频" },
+      reference_audio: { en: "Reference audio", zh: "参考音频生成" },
+      reference_video: { en: "Reference video", zh: "参考视频生成" },
+      video_dubbing: { en: "Video dubbing", zh: "视频翻配" },
+      audio_separation: { en: "Audio separation", zh: "音频分轨" },
+    },
+    description: { en: "Audio task type", zh: "音频任务类型" },
+  },
+};
+
+function seedAudioUsageSchema() {
+  return AUDIO_USAGE_SCHEMA;
+}
+
+function seedAudioUsageExamples() {
+  return [
+    { label: "文生音频 · 60s", facts: { audio_seconds: 60, task_type: "text_to_audio" } },
+    { label: "参考音频 · 60s", facts: { audio_seconds: 60, task_type: "reference_audio" } },
+    { label: "参考视频 · 60s", facts: { audio_seconds: 60, task_type: "reference_video" } },
+    { label: "视频翻配 · 60s", facts: { audio_seconds: 60, task_type: "video_dubbing" } },
+    { label: "音频分轨 · 60s × 2 轨", facts: { audio_seconds: 120, task_type: "audio_separation" } },
+  ];
+}
+
 function capabilityUsageProfiles(models, usageSchema, usageExamples) {
   const profiles = [];
   for (const model of Object.keys(models)) {
@@ -324,13 +371,13 @@ export const meta = {
   name: "Doubao",
   icon: "Doubao.Color",
   description: {
-    en: "Volcengine Doubao Seedance video generation and Seedream image generation",
-    zh: "火山引擎豆包 Seedance 视频生成与 Seedream 图片生成",
+    en: "Volcengine Doubao Seedance video, Seedream image and Seed-Audio generation",
+    zh: "火山引擎豆包 Seedance 视频、Seedream 图片与 Seed-Audio 音频生成",
   },
-  version: "1.6.1", // yunai fork
+  version: "1.7.0", // yunai fork
   author: { name: "QuantumNous" },
   channelTypes: [54, 45], // VolcEngine-type channels serve Ark video models with the same wire format
-  models: Object.keys(VIDEO_MODELS).concat(Object.keys(IMAGE_MODELS)),
+  models: Object.keys(VIDEO_MODELS).concat(Object.keys(IMAGE_MODELS), Object.keys(AUDIO_MODELS)), // yunai fork
   fetchMode: "per_task",
   upstreams: ["vendor", "new_api"],
   // Seedream streams its images when asked to (stream: true).
@@ -339,7 +386,8 @@ export const meta = {
   usageSchema: seedanceUsageSchema(DEFAULT_VIDEO_PROFILE),
   usageExamples: seedanceUsageExamples(DEFAULT_VIDEO_PROFILE),
   usageProfiles: capabilityUsageProfiles(VIDEO_MODELS, seedanceUsageSchema, seedanceUsageExamples).concat(
-    capabilityUsageProfiles(IMAGE_MODELS, seedreamUsageSchema, seedreamUsageExamples)
+    capabilityUsageProfiles(IMAGE_MODELS, seedreamUsageSchema, seedreamUsageExamples),
+    capabilityUsageProfiles(AUDIO_MODELS, seedAudioUsageSchema, seedAudioUsageExamples) // yunai fork
   ),
   // Ark's own paths; the gateway also serves each under /doubao.
   routes: [
@@ -348,6 +396,10 @@ export const meta = {
     // The vendor image API answers synchronously and has no task to re-query;
     // the complete response is delivered once and never persisted.
     { method: "POST", path: "/api/v3/images/generations", type: "submit", decode: "createImage", render: "imageCreated", retainResult: false },
+    // yunai fork: Seed-Audio answers synchronously on /api/v3/contents/generations;
+    // /v1/audio/generations exposes the same wire contract under the public /v1/ gateway prefix.
+    { method: "POST", path: "/api/v3/contents/generations", type: "submit", decode: "createAudio", render: "audioCreated", retainResult: false },
+    { method: "POST", path: "/v1/audio/generations", type: "submit", decode: "createAudio", render: "audioCreated", retainResult: false, models: Object.keys(AUDIO_MODELS) },
   ],
   protocols: [
     { name: "openai_responses", supports: ["stream", "sync", "background"] },
@@ -524,6 +576,134 @@ function imageProfile(ctx) {
 // endpoint IDs that reach the image route without any declared name.
 function imageTask(ctx) {
   return imageModelCandidates(ctx).some((model) => Object.prototype.hasOwnProperty.call(IMAGE_MODELS, model)) || IMAGE_ACTIONS.includes(ctx && ctx.action);
+}
+
+// yunai fork: Seed-Audio 1.5 synchronous audio generation helpers (/api/v3/contents/generations).
+function audioModelCandidates(ctx) {
+  const req = (ctx && ctx.requestBody) || {};
+  return [ctx && ctx.upstreamModel, ctx && ctx.model, req.model].map(trimmed).filter(Boolean);
+}
+
+function audioProfile(ctx) {
+  for (const model of audioModelCandidates(ctx)) {
+    if (Object.prototype.hasOwnProperty.call(AUDIO_MODELS, model)) return AUDIO_MODELS[model];
+  }
+  return DEFAULT_AUDIO_PROFILE;
+}
+
+function audioTask(ctx) {
+  return audioModelCandidates(ctx).some((model) => Object.prototype.hasOwnProperty.call(AUDIO_MODELS, model)) || AUDIO_ACTIONS.includes(ctx && ctx.action);
+}
+
+function classifyAudioTask(body) {
+  const content = Array.isArray(body && body.content) ? body.content : [];
+  let hasSeparate = false;
+  let hasDubbing = false;
+  let hasVideoItem = false;
+  let hasNonText = false;
+  for (const item of content) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const role = trimmed(item.role).toLowerCase();
+    const type = trimmed(item.type).toLowerCase();
+    if (role === "separate_audio") hasSeparate = true;
+    if (role === "dubbing_video") hasDubbing = true;
+    if (type === "video_url" || Object.prototype.hasOwnProperty.call(item, "video_url") || role === "reference_video") hasVideoItem = true;
+    if (type !== "text") hasNonText = true;
+  }
+  if (hasSeparate) return { taskType: "audio_separation", action: "audio_separation" };
+  if (hasDubbing || (body && body.dubbing_config != null && hasVideoItem)) return { taskType: "video_dubbing", action: "video_dubbing" };
+  if (hasVideoItem) return { taskType: "reference_video", action: "reference_to_audio" };
+  if (hasNonText) return { taskType: "reference_audio", action: "reference_to_audio" };
+  return { taskType: "text_to_audio", action: "text_to_audio" };
+}
+
+function audioTaskRatio(taskType) {
+  if (taskType === "reference_video") return 6;
+  if (taskType === "video_dubbing") return 4;
+  if (taskType === "audio_separation") return 0.35;
+  return 1;
+}
+
+function convertAudio(ctx) {
+  const req = ctx.requestBody || {};
+  const model = trimmed(ctx.upstreamModel || req.model);
+  if (!model) throw new Error("model is required");
+  if (req.stream !== undefined) {
+    if (typeof req.stream !== "boolean") throw new Error("stream must be a boolean");
+    if (req.stream === true) throw new Error("stream is not supported for audio generation");
+  }
+  const body = {};
+  for (const key of Object.keys(req)) {
+    if (key === "model" || key === "stream" || req[key] === undefined) continue;
+    body[key] = req[key];
+  }
+  body.model = model;
+  if (!Array.isArray(body.content) || body.content.length === 0) throw new Error("content is required");
+  for (const item of body.content) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("content items must be objects");
+    if (!trimmed(item.type)) throw new Error("content item type is required");
+  }
+  if (body.audio_config !== undefined) objectValue(body.audio_config, "audio_config");
+  if (body.dubbing_config !== undefined) objectValue(body.dubbing_config, "dubbing_config");
+  if (body.watermark !== undefined && typeof body.watermark !== "boolean") throw new Error("watermark must be a boolean");
+  if (body.seed !== undefined && !Number.isInteger(body.seed)) throw new Error("seed must be an integer");
+  if (body.include !== undefined && (!Array.isArray(body.include) || body.include.some((v) => typeof v !== "string" || !trimmed(v))))
+    throw new Error("include must be an array of non-empty strings");
+  const classified = classifyAudioTask(body);
+  const profile = audioProfile(ctx);
+  const reservedSeconds = classified.taskType === "audio_separation" ? profile.maxSeparationDuration : profile.maxDuration;
+  return {
+    body: body,
+    action: classified.action,
+    taskType: classified.taskType,
+    facts: { audio_seconds: Math.min(reservedSeconds, 3600), task_type: classified.taskType },
+  };
+}
+
+function audioURLEntries(body) {
+  const content = body && body.content;
+  if (!content || typeof content !== "object" || Array.isArray(content)) return [];
+  if (Array.isArray(content.audios)) {
+    return content.audios.filter((item) => item && typeof item === "object" && !Array.isArray(item) && trimmed(item.url));
+  }
+  if (trimmed(content.audio_url)) return [{ url: trimmed(content.audio_url) }];
+  return [];
+}
+
+function audioVideoURL(body) {
+  const content = body && body.content;
+  if (!content || typeof content !== "object" || Array.isArray(content)) return "";
+  if (trimmed(content.video_url)) return trimmed(content.video_url);
+  if (content.video && typeof content.video === "object" && trimmed(content.video.url)) return trimmed(content.video.url);
+  if (Array.isArray(content.videos)) {
+    const found = content.videos.find((item) => item && typeof item === "object" && trimmed(item.url));
+    if (found) return trimmed(found.url);
+  }
+  return "";
+}
+
+function hasAudioContent(body) {
+  const content = body && body.content;
+  return Boolean(content && typeof content === "object" && !Array.isArray(content) && (Array.isArray(content.audios) || trimmed(content.audio_url)));
+}
+
+function audioMimeType(item) {
+  const raw = trimmed((item && (item.mime_type || item.format)) || "").toLowerCase();
+  if (raw.startsWith("audio/")) return raw;
+  const target = raw || trimmed(item && item.url).split("?")[0].toLowerCase();
+  if (target.endsWith(".wav") || raw === "wav") return "audio/wav";
+  if (target.endsWith(".mp3") || raw === "mp3") return "audio/mpeg";
+  if (target.endsWith(".ogg") || target.endsWith(".opus") || raw === "ogg_opus") return "audio/ogg";
+  if (target.endsWith(".pcm") || raw === "pcm") return "audio/pcm";
+  return "";
+}
+
+function audioUsage(body, profile) {
+  const usage = (body && body.usage) || {};
+  const durationMs = Number(usage.duration_ms);
+  const maxSeconds = Math.min((profile && profile.maxSeparationDuration) || DEFAULT_AUDIO_PROFILE.maxSeparationDuration, 3600);
+  if (!Number.isFinite(durationMs) || durationMs < 0) return {};
+  return { audio_seconds: Math.min(Math.round(durationMs) / 1000, maxSeconds) };
 }
 
 function imageSizePixels(value) {
@@ -775,8 +955,28 @@ function responsesVideoText(ctx) {
   return '<video controls src="' + escaped + '"></video>';
 }
 
+function responsesAudioText(ctx, data) {
+  const parts = [];
+  audioURLEntries(data).forEach(function (_, index) {
+    const artifact = (ctx.artifacts || {})["audio-" + (index + 1)];
+    if (!artifact || !trimmed(artifact.url)) throw new Error("audio artifact is unavailable");
+    const escaped = artifact.url.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    parts.push('<audio controls src="' + escaped + '"></audio>');
+  });
+  if (audioVideoURL(data)) {
+    const videoArtifact = (ctx.artifacts || {}).video;
+    if (videoArtifact && trimmed(videoArtifact.url)) {
+      const escaped = videoArtifact.url.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      parts.push('<video controls src="' + escaped + '"></video>');
+    }
+  }
+  if (!parts.length) throw new Error("audio artifact is unavailable");
+  return parts.join("\n\n");
+}
+
 function responsesOutputText(ctx, task) {
   const data = artifactData(task);
+  if (audioTask(ctx) || hasAudioContent(data)) return responsesAudioText(ctx, data); // yunai fork
   if (!imageTask(ctx) && !Array.isArray(data.data)) return responsesVideoText(ctx);
   const parts = [];
   imageURLEntries(data).forEach(function (_, index) {
@@ -851,12 +1051,38 @@ export const native = {
   imageCreated: function (ctx, task) {
     return task.data && typeof task.data === "object" && !Array.isArray(task.data) ? task.data : {};
   },
+  // yunai fork: Seed-Audio synchronous content generation (/api/v3/contents/generations & /v1/audio/generations).
+  createAudio: function (ctx) {
+    if (!ctx.body || ctx.body.kind !== "json") throw new Error("JSON body required");
+    const body = ctx.body.value;
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("request body must be an object");
+    const model = trimmed(body.model);
+    if (!model) throw new Error("model is required");
+    const requestBody = Object.assign({}, body, { model: model });
+    const converted = convertAudio({ model: model, requestBody: requestBody });
+    return { kind: "submit", model: model, action: converted.action, requestBody: requestBody };
+  },
+  audioCreated: function (ctx, task) {
+    return task.data && typeof task.data === "object" && !Array.isArray(task.data) ? task.data : {};
+  },
   error: function (ctx, error) {
     return { error: { code: ERROR_CODES[error.httpStatus] || "InternalServiceError", message: error.message } };
   },
 };
 
 export function buildSubmitRequest(ctx) {
+  if (audioTask(ctx)) { // yunai fork
+    const converted = convertAudio(ctx);
+    return {
+      url: apiRoot(ctx) + "/api/v3/contents/generations",
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + ctx.apiKey },
+      body: converted.body,
+      action: converted.action,
+      rewriteModel: converted.body.model,
+      responseType: "json",
+    };
+  }
   if (imageTask(ctx)) {
     const converted = convertImage(ctx);
     const streaming = converted.body.stream === true;
@@ -955,6 +1181,23 @@ export function parseSubmitEvent(ctx, event, previousState) {
 }
 
 export function parseSubmitResponse(ctx, resp) {
+  if (audioTask(ctx)) { // yunai fork
+    const body = resp.body;
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("invalid audio generation response");
+    const audios = audioURLEntries(body);
+    const videoUrl = audioVideoURL(body);
+    if (!audios.length && !videoUrl) {
+      const failure =
+        body.error && typeof body.error === "object"
+          ? (trimmed(body.error.code) || "upstream_error") + ": " + (trimmed(body.error.message) || "audio generation failed")
+          : "audio generation returned no audio";
+      throw new Error(failure);
+    }
+    const taskId = trimmed(ctx.publicTaskId);
+    if (!taskId) throw new Error("missing gateway task id");
+    const primaryUrl = audios.length ? trimmed(audios[0].url) : videoUrl;
+    return { taskId: taskId, taskData: body, immediate: { status: "SUCCESS", progress: "100%", url: primaryUrl } };
+  }
   if (imageTask(ctx)) {
     const body = resp.body;
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("invalid image generation response");
@@ -982,6 +1225,14 @@ export function parseSubmitResponse(ctx, resp) {
 }
 
 export function extractUsage(ctx) {
+  if (audioTask(ctx)) { // yunai fork
+    const converted = convertAudio(ctx);
+    if (ctx.usagePurpose === "billing_ratios") {
+      const ratio = audioTaskRatio(converted.taskType);
+      return ratio === 1 ? null : { audio_task_ratio: ratio };
+    }
+    return converted.facts;
+  }
   if (imageTask(ctx)) {
     const facts = convertImage(ctx).facts;
     // Legacy per-call pricing multiplies the price by every ratio returned
@@ -1064,6 +1315,16 @@ function artifactData(ctx) {
 export function listArtifacts(task) {
   if (task.status !== "SUCCESS") return [];
   const data = artifactData(task);
+  if (audioTask(task) || hasAudioContent(data)) { // yunai fork
+    const artifacts = audioURLEntries(data).map(function (item, index) {
+      const artifact = { key: "audio-" + (index + 1), type: "audio" };
+      const mime = audioMimeType(item);
+      if (mime) artifact.mimeType = mime;
+      return artifact;
+    });
+    if (audioVideoURL(data)) artifacts.push({ key: "video", type: "video" });
+    return artifacts;
+  }
   if (imageTask(task) || Array.isArray(data.data)) {
     return imageURLEntries(data).map(function (item, index) {
       const artifact = { key: "image-" + (index + 1), type: "image" };
@@ -1082,7 +1343,15 @@ export function listArtifacts(task) {
 export function buildContentRequest(ctx) {
   const data = artifactData(ctx);
   let url = "";
-  if (String(ctx.artifactKey || "").startsWith("image-")) {
+  if (String(ctx.artifactKey || "").startsWith("audio-")) { // yunai fork
+    const entries = audioURLEntries(data);
+    const index = entries.findIndex(function (_, position) {
+      return ctx.artifactKey === "audio-" + (position + 1);
+    });
+    url = index >= 0 ? trimmed(entries[index].url) : "";
+  } else if (ctx.artifactKey === "video" && hasAudioContent(data)) { // yunai fork
+    url = audioVideoURL(data);
+  } else if (String(ctx.artifactKey || "").startsWith("image-")) {
     const entries = imageURLEntries(data);
     const index = entries.findIndex(function (_, position) {
       return ctx.artifactKey === "image-" + (position + 1);
@@ -1098,6 +1367,7 @@ export function buildContentRequest(ctx) {
 }
 
 export function extractUsageOnComplete(task, taskResult, body) {
+  if (audioTask(task)) return audioUsage(body || {}, audioProfile(task)); // yunai fork
   if (imageTask(task)) return imageUsage(body || {}, imageProfile(task));
   if (!body || body.status !== "succeeded") return {};
   const facts = {};
@@ -1122,6 +1392,26 @@ export const protocols = {
       if (req.input !== undefined && typeof req.input !== "string" && !Array.isArray(req.input)) throw new Error("input must be a string or array");
       if (req.images !== undefined && !Array.isArray(req.images)) throw new Error("images must be an array");
       const input = responsesInput(req);
+      if (audioTask({ upstreamModel: ctx.upstreamModel, model: model })) { // yunai fork
+        const requestBody = { model: model };
+        if (Array.isArray(req.content) && req.content.length > 0) {
+          requestBody.content = req.content;
+        } else {
+          const content = [];
+          const prompt = input.prompt || trimmed(req.prompt);
+          if (prompt) content.push({ type: "text", text: prompt });
+          for (const image of input.images) {
+            content.push({ type: "image_url", role: "reference_image", image_url: { url: image } });
+          }
+          if (!content.length) throw new Error("input is required");
+          requestBody.content = content;
+        }
+        for (const key of AUDIO_REQUEST_KEYS) {
+          if (Object.prototype.hasOwnProperty.call(req, key)) requestBody[key] = req[key];
+        }
+        const converted = convertAudio({ upstreamModel: ctx.upstreamModel, model: model, requestBody: requestBody });
+        return { kind: "submit", model: model, action: converted.action, requestBody: requestBody };
+      }
       if (imageTask({ upstreamModel: ctx.upstreamModel, model: model })) {
         const prompt = input.prompt || trimmed(req.prompt);
         const listed = Array.isArray(req.image) ? req.image : req.image === undefined ? [] : [req.image];

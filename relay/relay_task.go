@@ -496,6 +496,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 				info.PriceData.Quota = finalQuota
 			}
 		}
+		forkMergeImmediateTaskUsageFacts(info, parsed.Immediate) // yunai fork
 	}
 
 	info.PriceData.Quota = finalQuota

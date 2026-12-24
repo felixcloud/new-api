@@ -2,10 +2,13 @@ package service
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -57,4 +60,22 @@ func TestSettle_ForkFailureKeepsRefundOnly(t *testing.T) {
 	settled := forkSettleTaskBillingOnComplete(ctx, &mockAdaptor{}, task, &relaycommon.TaskInfo{Status: model.TaskStatusFailure})
 	assert.False(t, settled)
 	assert.Equal(t, int64(0), countLogs(t), "失败任务由调用方 RefundTaskQuota 退款, 结算阶段不写日志")
+}
+
+// yunai fork: 同步完成（immediate SUCCESS）音频任务在单条消费日志中写入最终 usage_facts 与顶层 audio_seconds，不标 task_pending
+func TestAnnotateTaskSubmitLog_ForkPublishesAudioSecondsForInlineTask(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/generations", nil)
+	info := &relaycommon.RelayInfo{
+		TaskUsageFacts: map[string]any{"audio_seconds": 1.36, "task_type": "text_to_audio"},
+	}
+	task := &model.Task{Status: model.TaskStatusSuccess}
+	other := model.NewLogOther()
+
+	forkAnnotateTaskSubmitLog(c, info, task, other)
+
+	encoded := other.JSONString()
+	assert.Contains(t, encoded, `"audio_seconds":1.36`)
+	assert.Contains(t, encoded, `"task_type":"text_to_audio"`)
+	assert.NotContains(t, encoded, `"task_pending"`)
 }

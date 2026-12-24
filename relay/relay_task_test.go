@@ -930,3 +930,22 @@ export function extractUsage() { return {seconds:2}; }
 		})
 	}
 }
+
+// yunai fork: 倍率计费路径下，同步完成任务应把 extractUsageOnComplete 返回的实际事实覆盖合并到 TaskUsageFacts
+func TestForkMergeImmediateTaskUsageFacts(t *testing.T) {
+	info := &relaycommon.RelayInfo{
+		TaskUsageFacts: map[string]any{"audio_seconds": float64(360), "task_type": "text_to_audio"},
+	}
+	forkMergeImmediateTaskUsageFacts(info, &relaycommon.TaskInfo{
+		Status:     model.TaskStatusSuccess,
+		UsageFacts: map[string]any{"audio_seconds": 1.36},
+	})
+	assert.Equal(t, map[string]any{"audio_seconds": 1.36, "task_type": "text_to_audio"}, info.TaskUsageFacts)
+
+	// 失败或空完成事实时保持原有记录不被污染
+	forkMergeImmediateTaskUsageFacts(info, &relaycommon.TaskInfo{
+		Status:     model.TaskStatusFailure,
+		UsageFacts: map[string]any{"audio_seconds": float64(0)},
+	})
+	assert.Equal(t, map[string]any{"audio_seconds": 1.36, "task_type": "text_to_audio"}, info.TaskUsageFacts)
+}

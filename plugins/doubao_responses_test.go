@@ -1813,3 +1813,277 @@ func TestDoubaoSeedance26FlashFork(t *testing.T) {
 		}
 	})
 }
+
+// yunai fork: Seed-Audio 1.5 (doubao-seed-audio-1-5-261128) synchronous audio generation
+// on /api/v3/contents/generations, /v1/audio/generations, and /v1/responses.
+func TestDoubaoSeedAudioFork(t *testing.T) {
+	registry, plugin := newDoubaoPlugin(t)
+	const modelName = "doubao-seed-audio-1-5-261128"
+
+	t.Run("routes, host protocols, and usage profile", func(t *testing.T) {
+		for _, tc := range []struct {
+			path       string
+			pinned     bool
+			wantModels []string
+		}{
+			{"/api/v3/contents/generations", false, nil},
+			{"/doubao/api/v3/contents/generations", true, nil},
+			{"/v1/audio/generations", false, []string{modelName}},
+			{"/doubao/v1/audio/generations", true, []string{modelName}},
+		} {
+			binding, found := registry.Generation().LookupDeclaredRoute(http.MethodPost, tc.path)
+			require.True(t, found, tc.path)
+			assert.Equal(t, "doubao", binding.Plugin.Meta.Key, tc.path)
+			assert.Equal(t, jsplugin.RouteTypeSubmit, binding.Route.Type, tc.path)
+			assert.Equal(t, "createAudio", binding.Route.Decode, tc.path)
+			assert.Equal(t, "audioCreated", binding.Route.Render, tc.path)
+			require.NotNil(t, binding.Route.RetainResult, tc.path)
+			assert.False(t, *binding.Route.RetainResult, tc.path)
+			assert.Equal(t, tc.pinned, binding.Pinned, tc.path)
+			assert.Equal(t, tc.wantModels, binding.Route.Models, tc.path)
+		}
+
+		binding, found := registry.Generation().LookupEndpoint(http.MethodPost, "/v1/responses", modelName)
+		require.True(t, found)
+		assert.Equal(t, "openai_responses", binding.Protocol)
+
+		_, found = registry.Generation().LookupEndpoint(http.MethodPost, "/v1/videos", modelName)
+		assert.False(t, found)
+		_, found = registry.Generation().LookupEndpoint(http.MethodPost, "/v1/images/generations", modelName)
+		assert.False(t, found)
+
+		schema, examples := plugin.Meta.UsageForModel(modelName)
+		assert.Equal(t, []string{"audio_seconds", "task_type"}, slices.Sorted(maps.Keys(schema)))
+		assert.Equal(t, "second", schema["audio_seconds"].Unit)
+		assert.Equal(t, []string{"text_to_audio", "reference_audio", "reference_video", "video_dubbing", "audio_separation"}, schema["task_type"].Enum)
+		assert.Len(t, examples, 5)
+	})
+
+	t.Run("submission classifies all 5 task modes and forwards Ark options", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			body       map[string]any
+			wantAction string
+			wantFacts  map[string]any
+			wantRatio  *float64
+		}{
+			{
+				name: "text to audio",
+				body: map[string]any{
+					"model":         modelName,
+					"content":       []any{map[string]any{"type": "text", "text": "你好"}},
+					"output_format": "wav",
+					"audio_config":  map[string]any{"sample_rate": 44100},
+				},
+				wantAction: "text_to_audio",
+				wantFacts:  map[string]any{"audio_seconds": float64(360), "task_type": "text_to_audio"},
+			},
+			{
+				name: "reference audio without video",
+				body: map[string]any{
+					"model": modelName,
+					"content": []any{
+						map[string]any{"type": "text", "text": "旁白"},
+						map[string]any{"type": "audio_url", "role": "reference_audio", "audio_url": map[string]any{"url": "speaker://demo"}},
+					},
+				},
+				wantAction: "reference_to_audio",
+				wantFacts:  map[string]any{"audio_seconds": float64(360), "task_type": "reference_audio"},
+			},
+			{
+				name: "reference video",
+				body: map[string]any{
+					"model": modelName,
+					"content": []any{
+						map[string]any{"type": "text", "text": "配乐"},
+						map[string]any{"type": "video_url", "role": "reference_video", "video_url": map[string]any{"url": "https://cdn.example/ref.mp4"}},
+					},
+				},
+				wantAction: "reference_to_audio",
+				wantFacts:  map[string]any{"audio_seconds": float64(360), "task_type": "reference_video"},
+				wantRatio:  common.GetPointer(6.0),
+			},
+			{
+				name: "video dubbing",
+				body: map[string]any{
+					"model": modelName,
+					"content": []any{
+						map[string]any{"type": "video_url", "role": "dubbing_video", "video_url": map[string]any{"url": "https://cdn.example/src.mp4"}},
+					},
+					"dubbing_config": map[string]any{"target_language": "en"},
+					"include":        []any{"video_url", "subtitles.srt"},
+				},
+				wantAction: "video_dubbing",
+				wantFacts:  map[string]any{"audio_seconds": float64(360), "task_type": "video_dubbing"},
+				wantRatio:  common.GetPointer(4.0),
+			},
+			{
+				name: "audio separation reserves cumulative 6-track ceiling",
+				body: map[string]any{
+					"model": modelName,
+					"content": []any{
+						map[string]any{"type": "text", "text": "拆分人声和背景音乐"},
+						map[string]any{"type": "audio_url", "role": "separate_audio", "audio_url": map[string]any{"url": "https://cdn.example/mix.wav"}},
+					},
+				},
+				wantAction: "audio_separation",
+				wantFacts:  map[string]any{"audio_seconds": float64(2160), "task_type": "audio_separation"},
+				wantRatio:  common.GetPointer(0.35),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				decodedVal, err := plugin.Engine.CallPath(t.Context(), "native", []string{"createAudio"}, map[string]any{
+					"path": "/v1/audio/generations", "body": map[string]any{"kind": "json", "value": tc.body},
+				})
+				require.NoError(t, err)
+				decoded := alibabaObject(t, decodedVal)
+				assert.Equal(t, modelName, decoded["model"])
+				assert.Equal(t, tc.wantAction, decoded["action"])
+
+				reqBody := decoded["requestBody"].(map[string]any)
+				body, facts, url := submitDoubaoImage(t, plugin, tc.wantAction, reqBody)
+				assert.Equal(t, doubaoBaseURL+"/api/v3/contents/generations", url)
+				assert.Equal(t, modelName, body["model"])
+				assert.Equal(t, tc.wantFacts, facts)
+
+				ratioVal, err := plugin.Engine.Call(t.Context(), "extractUsage", map[string]any{
+					"model": modelName, "upstreamModel": modelName, "action": tc.wantAction,
+					"usagePurpose": "billing_ratios", "requestBody": reqBody,
+				})
+				require.NoError(t, err)
+				if tc.wantRatio == nil {
+					assert.Nil(t, ratioVal)
+				} else {
+					assert.InDelta(t, *tc.wantRatio, alibabaObject(t, ratioVal)["audio_task_ratio"], 1e-9)
+				}
+
+				gatewaySent, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{
+					"model": modelName, "upstreamModel": modelName, "action": tc.wantAction,
+					"baseUrl": "https://upstream.example", "apiKey": "sk-gw",
+					"upstream": map[string]any{"kind": "new_api"}, "requestBody": reqBody,
+				})
+				require.NoError(t, err)
+				assert.Equal(t, "https://upstream.example/doubao/api/v3/contents/generations", alibabaObject(t, gatewaySent)["url"])
+			})
+		}
+	})
+
+	t.Run("validation rejects malformed audio requests", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			body    map[string]any
+			wantErr string
+		}{
+			{"empty content", map[string]any{"model": modelName, "content": []any{}}, "content is required"},
+			{"missing content", map[string]any{"model": modelName}, "content is required"},
+			{"non-object item", map[string]any{"model": modelName, "content": []any{"hi"}}, "content items must be objects"},
+			{"missing item type", map[string]any{"model": modelName, "content": []any{map[string]any{"text": "hi"}}}, "content item type is required"},
+			{"stream unsupported", map[string]any{"model": modelName, "stream": true, "content": []any{map[string]any{"type": "text", "text": "hi"}}}, "stream is not supported"},
+			{"invalid audio_config", map[string]any{"model": modelName, "audio_config": "bad", "content": []any{map[string]any{"type": "text", "text": "hi"}}}, "audio_config must be an object"},
+			{"invalid dubbing_config", map[string]any{"model": modelName, "dubbing_config": []any{}, "content": []any{map[string]any{"type": "text", "text": "hi"}}}, "dubbing_config must be an object"},
+			{"invalid include", map[string]any{"model": modelName, "include": []any{""}, "content": []any{map[string]any{"type": "text", "text": "hi"}}}, "include must be an array"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := plugin.Engine.CallPath(t.Context(), "native", []string{"createAudio"}, map[string]any{
+					"path": "/v1/audio/generations", "body": map[string]any{"kind": "json", "value": tc.body},
+				})
+				require.ErrorContains(t, err, tc.wantErr)
+			})
+		}
+	})
+
+	// Fixture mirrors real Ark response captured on 2026-12-24 (signed URL replaced).
+	t.Run("live-shape response settles duration_ms, renders verbatim, and exposes Responses artifacts", func(t *testing.T) {
+		arkResp := map[string]any{
+			"id":    "021798122178436f9ead4448922f8f0cebf0ae02d9ef39c7f7aea",
+			"model": modelName,
+			"content": map[string]any{
+				"audios": []any{
+					map[string]any{"url": "https://ark-acg-cn-beijing.example/audio1.wav?sig=secret"},
+				},
+			},
+			"created": 1798122178,
+			"usage": map[string]any{
+				"duration_ms":       1360,
+				"final_duration_ms": 689,
+			},
+		}
+		info := &relaycommon.RelayInfo{
+			OriginModelName: modelName,
+			ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: modelName, ChannelBaseUrl: doubaoBaseURL},
+			TaskRelayInfo:   &relaycommon.TaskRelayInfo{PublicTaskID: "task_audio_public", Action: "text_to_audio"},
+		}
+		adaptor := taskplugin.New(plugin)
+		adaptor.Init(info)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/generations", nil)
+		c.Set("task_request", map[string]any{"model": modelName, "content": []any{map[string]any{"type": "text", "text": "你好"}}})
+		encoded, err := common.Marshal(arkResp)
+		require.NoError(t, err)
+		parsed, taskErr := adaptor.ParseResponse(c, &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(encoded)),
+		}, info)
+		require.Nil(t, taskErr)
+		require.NotNil(t, parsed.Immediate)
+		assert.Equal(t, "SUCCESS", parsed.Immediate.Status)
+		assert.Equal(t, "100%", parsed.Immediate.Progress)
+		assert.Equal(t, "https://ark-acg-cn-beijing.example/audio1.wav?sig=secret", parsed.Immediate.Url)
+		assert.Equal(t, map[string]any{"audio_seconds": 1.36}, parsed.Immediate.UsageFacts)
+
+		presented, err := plugin.Engine.CallPath(t.Context(), "native", []string{"audioCreated"}, map[string]any{}, map[string]any{
+			"task_id": "task_audio_public", "status": "SUCCESS", "data": arkResp,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, alibabaObject(t, arkResp), alibabaObject(t, presented))
+
+		// Clamping & invalid duration_ms protection
+		queryCtx := map[string]any{"model": modelName, "upstreamModel": modelName, "action": "audio_separation"}
+		clamped, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", queryCtx, map[string]any{"status": "SUCCESS"}, map[string]any{
+			"usage": map[string]any{"duration_ms": 999999999},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"audio_seconds": float64(2160)}, alibabaObject(t, clamped))
+
+		missing, err := plugin.Engine.Call(t.Context(), "extractUsageOnComplete", queryCtx, map[string]any{"status": "SUCCESS"}, map[string]any{
+			"usage": map[string]any{"duration_ms": -5},
+		})
+		require.NoError(t, err)
+		assert.Empty(t, alibabaObject(t, missing))
+
+		// Empty deliverable fails submission
+		_, err = plugin.Engine.Call(t.Context(), "parseSubmitResponse", map[string]any{
+			"model": modelName, "upstreamModel": modelName, "action": "text_to_audio", "publicTaskId": "task_audio_public",
+		}, map[string]any{"body": map[string]any{"content": map[string]any{"audios": []any{}}}})
+		require.ErrorContains(t, err, "audio generation returned no audio")
+
+		// Responses protocol decode + artifacts + renderFinal
+		respIntent, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_responses", "decodeRequest"}, map[string]any{
+			"model": modelName, "upstreamModel": modelName,
+			"body": map[string]any{"kind": "json", "value": map[string]any{"model": modelName, "input": "夜雨声与柔和钢琴"}},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "text_to_audio", alibabaObject(t, respIntent)["action"])
+
+		artifactsVal, err := plugin.Engine.Call(t.Context(), "listArtifacts", map[string]any{
+			"model": modelName, "upstreamModel": modelName, "action": "text_to_audio", "status": "SUCCESS", "data": arkResp,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []any{map[string]any{"key": "audio-1", "type": "audio", "mimeType": "audio/wav"}}, artifactsVal)
+
+		contentReq, err := plugin.Engine.Call(t.Context(), "buildContentRequest", map[string]any{
+			"artifactKey": "audio-1", "data": arkResp, "clientRequest": map[string]any{"method": "GET"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "https://ark-acg-cn-beijing.example/audio1.wav?sig=secret", alibabaObject(t, contentReq)["url"])
+
+		finalVal, err := plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_responses", "renderFinal"}, map[string]any{
+			"model": modelName, "upstreamModel": modelName, "action": "text_to_audio",
+			"artifacts": map[string]any{"audio-1": map[string]any{"key": "audio-1", "type": "audio", "url": "https://gw.example/a1"}},
+		}, map[string]any{"status": "SUCCESS", "data": arkResp})
+		require.NoError(t, err)
+		out := alibabaObject(t, finalVal)["output"].([]any)[0].(map[string]any)["content"].([]any)[0].(map[string]any)["text"]
+		assert.Equal(t, `<audio controls src="https://gw.example/a1"></audio>`, out)
+	})
+}
